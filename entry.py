@@ -159,7 +159,8 @@ def main():
         while cov_now < COVER_TARGET and ptr < len(order):
             uncov = ~covered
             best, best_val = None, 0.0
-            for k in order[ptr:ptr + 250]:
+            CI = int(os.environ.get("CIDX", "600"))
+            for k in order[ptr:ptr + CI]:
                 k = int(k)
                 if covered[k]:
                     continue
@@ -172,7 +173,7 @@ def main():
                 val = gain / max(dist, 0.1)
                 if val > best_val:
                     best_val, best = val, (li, tt, pj, q, mask)
-            ptr += 250
+            ptr += CI
             if best is None:
                 continue
             li, tt, pj, q, mask = best
