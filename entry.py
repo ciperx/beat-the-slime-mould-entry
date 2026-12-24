@@ -1,7 +1,7 @@
 """entry.py - beat the slime mould.
-Design: 2-edge-connected tour over all peaks (cut_off = 0), chords to cut detour,
-then greedy population spurs (best extra people per km) until coverage target.
-Deterministic, no files/no internet, ~seconds per city.
+Two candidate backbones (TSP cycle, MST+bridge-cover), chords to cut mean detour,
+greedy population spurs (best extra people per km) until coverage target, leaf prune.
+Shortest backbone wins. Deterministic, no files/no internet, seconds per city.
 Run: python entry.py city.json network.json
 """
 import json
@@ -12,26 +12,15 @@ import sys
 import numpy as np
 from scipy.spatial import Delaunay, cKDTree
 
-COVER_TARGET = float(os.environ.get("COVER_TARGET", "0.76"))     # share of people within 1 km of track
-DETOUR_TARGET = float(os.environ.get("DETOUR_TARGET", "1.36"))    # mean network/straight over peak pairs
+COVER_TARGET = float(os.environ.get("COVER_TARGET", "0.76"))
+DETOUR_TARGET = float(os.environ.get("DETOUR_TARGET", "1.36"))
 NEAR_KM = 1.0
 PRUNE_TARGET = float(os.environ.get("PRUNE_TARGET", "0.75"))
-SAMPLE = 1.0            # km between samples along a segment for coverage counting
-
-
-def seg_dist(P, A, B):
-    """distance from points P (n,2) to segment AB"""
-    v = B - A
-    L2 = float(v @ v)
-    if L2 < 1e-12:
-        return np.hypot(*(P - A).T)
-    t = np.clip(((P - A) @ v) / L2, 0.0, 1.0)
-    proj = A + t[:, None] * v
-    return np.hypot(*(P - proj).T)
+SAMPLE = 1.0
+INF = 1e9
 
 
 def seg_cover_mask(P, A, B, near=NEAR_KM, sample=SAMPLE):
-    """mask of points within `near` km of segment AB (sampled)"""
     L = math.dist(A, B)
     n = max(2, int(L / sample) + 1)
     ts = np.linspace(0.0, 1.0, n)
@@ -41,10 +30,8 @@ def seg_cover_mask(P, A, B, near=NEAR_KM, sample=SAMPLE):
 
 
 def tsp_cycle(P):
-    """nearest neighbour + 2-opt cycle over points P (m,2). Deterministic."""
     m = len(P)
     D = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
-    # start at the point furthest from the centroid (stable tie-break by index)
     c = P.mean(axis=0)
     start = int(np.argmax(((P - c) ** 2).sum(axis=1)))
     unused = set(range(m))
@@ -55,8 +42,6 @@ def tsp_cycle(P):
         nxt = min(unused, key=lambda j: (D[last, j], j))
         tour.append(nxt)
         unused.discard(nxt)
-    def length(t):
-        return sum(D[t[i], t[(i + 1) % m]] for i in range(m))
     improved = True
     while improved:
         improved = False
@@ -69,19 +54,128 @@ def tsp_cycle(P):
                 if D[a, b] + D[c2, d2] > D[a, c2] + D[b, d2] + 1e-9:
                     tour[i + 1:j + 1] = tour[i + 1:j + 1][::-1]
                     improved = True
-    return tour, D
+    return [(tour[i], tour[(i + 1) % m]) for i in range(m)], D
 
 
-def floyd(D):
-    n = D.shape[0]
-    D = D.copy()
+def alt_backbone(peaks, D, m):
+    in_tree = np.zeros(m, bool)
+    in_tree[0] = True
+    bestd = D[0].copy()
+    par = np.zeros(m, int)
+    tree = []
+    for _ in range(m - 1):
+        j = int(np.argmin(np.where(~in_tree, bestd, np.inf)))
+        in_tree[j] = True
+        tree.append((int(par[j]), j))
+        upd = (~in_tree) & (D[j] < bestd)
+        bestd = np.where(upd, D[j], bestd)
+        par = np.where(upd, j, par)
+    adj = {i: [] for i in range(m)}
+    for a, b in tree:
+        adj[a].append(b)
+        adj[b].append(a)
+
+    def tree_path(i, j):
+        prev = {i: None}
+        q = [i]
+        while q:
+            u = q.pop(0)
+            if u == j:
+                break
+            for v in adj[u]:
+                if v not in prev:
+                    prev[v] = u
+                    q.append(v)
+        path = []
+        u = j
+        while prev[u] is not None:
+            path.append((min(prev[u], u), max(prev[u], u)))
+            u = prev[u]
+        return path
+
+    uncovered = set((min(a, b), max(a, b)) for a, b in tree)
+    tri = Delaunay(peaks)
+    cands = set()
+    for t in tri.simplices:
+        for a, b in ((t[0], t[1]), (t[1], t[2]), (t[0], t[2])):
+            if a != b:
+                cands.add((min(int(a), int(b)), max(int(a), int(b))))
+    edges = list(tree)
+    have = set((min(a, b), max(a, b)) for a, b in edges)
+    while uncovered:
+        be, bs, bh = None, -1.0, None
+        for (i, j) in cands:
+            if (i, j) in have:
+                continue
+            p = tree_path(i, j)
+            hits = [e for e in p if e in uncovered]
+            if not hits:
+                continue
+            sc = len(hits) / D[i, j]
+            if sc > bs:
+                bs, be, bh = sc, (i, j), hits
+        if be is None:
+            break
+        edges.append(be)
+        have.add(be)
+        for e in bh:
+            uncovered.discard(e)
+    return edges
+
+
+def floyd(A):
+    n = A.shape[0]
     for k in range(n):
-        D = np.minimum(D, D[:, [k]] + D[[k], :])
-    return D
+        A = np.minimum(A, A[:, [k]] + A[[k], :])
+    return A
+
+
+def matrix(D, m, edges):
+    A = np.full((m, m), INF)
+    np.fill_diagonal(A, 0.0)
+    for i, j in edges:
+        if D[i, j] < A[i, j]:
+            A[i, j] = A[j, i] = D[i, j]
+    return A
+
+
+def mean_detour(SP, D, m):
+    iu = np.triu_indices(m, 1)
+    return float((SP[:m, :m][iu] / np.maximum(D[iu], 1e-9)).mean())
+
+
+def chords_stage(peaks, m, D, edges):
+    A = matrix(D, m, edges)
+    SP = floyd(A)
+    cur = mean_detour(SP, D, m)
+    tri = Delaunay(peaks)
+    cand = set()
+    for t in tri.simplices:
+        for a, b in ((t[0], t[1]), (t[1], t[2]), (t[0], t[2])):
+            if a != b:
+                cand.add((min(int(a), int(b)), max(int(a), int(b))))
+    have = set((min(a, b), max(a, b)) for a, b in edges)
+    while cur > DETOUR_TARGET:
+        best, best_gain = None, 0.0
+        for (i, j) in cand:
+            if (i, j) in have or A[i, j] < INF:
+                continue
+            w = D[i, j]
+            csp = np.minimum(SP, np.minimum(SP[:, [i]] + w + SP[[j], :], SP[:, [j]] + w + SP[[i], :]))
+            score = (cur - mean_detour(csp, D, m)) / max(w, 0.1)
+            if score > best_gain:
+                best_gain, best = score, (i, j, csp)
+        if best is None or best_gain <= 1e-9:
+            break
+        i, j, SP = best
+        A[i, j] = A[j, i] = D[i, j]
+        have.add((i, j))
+        edges.append((i, j))
+        cur = mean_detour(SP, D, m)
+    return edges
 
 
 def nearest_on_net(q, node_xy, links):
-    """nearest point on any existing segment: (dist, link idx, t, point)"""
     idx = np.array([l[0] for l in links])
     idx2 = np.array([l[1] for l in links])
     A = node_xy[idx]
@@ -95,59 +189,9 @@ def nearest_on_net(q, node_xy, links):
     return float(d[i]), i, float(t[i]), proj[i]
 
 
-def main():
-    city = json.load(open(sys.argv[1]))
-    peaks = np.array(city["peaks"], float)
-    people = np.array(city["people"], float)
-    m = len(peaks)
-    P = people[:, :2]
-    W = people[:, 2].astype(float)
-    total = float(W.sum())
-
-    tour, D = tsp_cycle(peaks)
-    edges = [(tour[i], tour[(i + 1) % m]) for i in range(m)]
-    INF = 1e9
-    A = np.full((m, m), INF)
-    np.fill_diagonal(A, 0.0)
-    for i, j in edges:
-        A[i, j] = A[j, i] = D[i, j]
-    SP = floyd(A)
-
-    # ---- chords greedily chosen: biggest drop in mean detour per km ----------
-    def mean_detour(SPmat):
-        S = SPmat[:m, :m]
-        iu = np.triu_indices(m, 1)
-        return float((S[iu] / np.maximum(D[iu], 1e-9)).mean())
-
-    cur = mean_detour(SP)
-    tri = Delaunay(peaks)
-    cand = set()
-    for t in tri.simplices:
-        for a, b in ((t[0], t[1]), (t[1], t[2]), (t[0], t[2])):
-            if a != b:
-                cand.add((min(a, b), max(a, b)))
-    while cur > DETOUR_TARGET:
-        best, best_gain = None, 0.0
-        for (i, j) in cand:
-            if A[i, j] < INF or (i, j) in edges:
-                continue
-            w = D[i, j]
-            cand_sp = np.minimum(SP, np.minimum(SP[:, [i]] + w + SP[[j], :], SP[:, [j]] + w + SP[[i], :]))
-            gain = cur - mean_detour(cand_sp)
-            score = gain / max(w, 0.1)
-            if score > best_gain:
-                best_gain, best = score, (i, j, cand_sp)
-        if best is None or best_gain <= 1e-9:
-            break
-        i, j, SP = best
-        A[i, j] = A[j, i] = D[i, j]
-        edges.append((i, j))
-        cur = mean_detour(SP)
-
+def spur_stage(peaks, P, W, total, m, edges):
     nodes = [tuple(p) for p in peaks]
     links = list(edges)
-
-    # ---- greedy population spurs -------------------------------------------
     covered = np.zeros(len(P), bool)
     for (a, b) in links:
         covered |= seg_cover_mask(P, np.array(nodes[a]), np.array(nodes[b]))
@@ -156,10 +200,10 @@ def main():
         order = np.argsort(-W, kind="stable")
         ptr = 0
         node_xy = np.array(nodes)
+        CI = int(os.environ.get("CIDX", "600"))
         while cov_now < COVER_TARGET and ptr < len(order):
             uncov = ~covered
             best, best_val = None, 0.0
-            CI = int(os.environ.get("CIDX", "600"))
             for k in order[ptr:ptr + CI]:
                 k = int(k)
                 if covered[k]:
@@ -183,7 +227,6 @@ def main():
             elif tt > 0.98:
                 src_i = b0
             else:
-                # split the edge at the projection point (T junction)
                 nodes.append((float(pj[0]), float(pj[1])))
                 node_xy = np.append(node_xy, [pj], axis=0)
                 src_i = len(nodes) - 1
@@ -194,9 +237,8 @@ def main():
             links.append((src_i, len(nodes) - 1))
             covered |= mask
             cov_now = float(W[covered].sum()) / total
-            ptr = 0  # a new node may make earlier cells cheaper
+            ptr = 0
 
-    # ---- prune leaf spurs while coverage stays above PRUNE_TARGET ---------
     if len(links) > m:
         masks = [seg_cover_mask(P, np.array(nodes[a]), np.array(nodes[b])) for a, b in links]
         counts = np.zeros(len(P), np.int32)
@@ -228,6 +270,27 @@ def main():
                     deg[leaf] = 0
                     changed = True
         links = [e for i, e in enumerate(links) if alive[i]]
+    return nodes, links
+
+
+def main():
+    city = json.load(open(sys.argv[1]))
+    peaks = np.array(city["peaks"], float)
+    people = np.array(city["people"], float)
+    m = len(peaks)
+    P = people[:, :2]
+    W = people[:, 2].astype(float)
+    total = float(W.sum())
+
+    e_tsp, D = tsp_cycle(peaks)
+    e_alt = alt_backbone(peaks, D, m)
+    best = None
+    for eb in (e_tsp, e_alt):
+        ed = chords_stage(peaks, m, D, [(int(a), int(b)) for a, b in eb])
+        L = sum(float(D[a, b]) for a, b in ed)
+        if best is None or L < best[0] - 1e-9:
+            best = (L, ed)
+    nodes, links = spur_stage(peaks, P, W, total, m, best[1])
 
     out = {"nodes": [[float(x), float(y)] for x, y in nodes],
            "links": [[int(a), int(b)] for a, b in links],
